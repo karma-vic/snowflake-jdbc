@@ -75,6 +75,7 @@ import net.snowflake.client.internal.log.SFLoggerFactory;
 import net.snowflake.client.internal.log.SFLoggerUtil;
 import net.snowflake.client.internal.util.Stopwatch;
 import net.snowflake.common.core.SqlState;
+import org.apache.commons.io.IOUtils;
 
 /** Snowflake connection implementation */
 public class SnowflakeConnectionImpl implements Connection, SnowflakeConnection {
@@ -1245,6 +1246,8 @@ public class SnowflakeConnectionImpl implements Connection, SnowflakeConnection 
       try {
         return new GZIPInputStream(stream);
       } catch (IOException ex) {
+        // The caller never gets the stream on this path, so close it here.
+        IOUtils.closeQuietly(stream);
         throw new SnowflakeSQLLoggedException(
             sfSession,
             ErrorCode.INTERNAL_ERROR.getMessageCode(),

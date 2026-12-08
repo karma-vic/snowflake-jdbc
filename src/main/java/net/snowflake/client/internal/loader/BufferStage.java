@@ -78,6 +78,9 @@ public class BufferStage {
   // Current output stream
   private OutputStream _outstream = null;
 
+  // Current file's own stream, underneath _outstream
+  private OutputStream _fileStream = null;
+
   // Current file
   private File _file = null;
 
@@ -146,6 +149,7 @@ public class BufferStage {
       logger.debug("openFile: {}", fName);
 
       OutputStream fileStream = new FileOutputStream(fName);
+      _fileStream = fileStream;
       if (_loader._compressDataBeforePut) {
         OutputStream gzipOutputStream =
             new GZIPOutputStream(fileStream, 64 * 1024, true) {
@@ -162,7 +166,36 @@ public class BufferStage {
 
       _fileCount++;
     } catch (IOException ex) {
+      try {
+        closeFile();
+      } catch (IOException closeEx) {
+        ex.addSuppressed(closeEx);
+      }
       _loader.abort(new Loader.ConnectionError(Utils.getCause(ex)));
+    }
+  }
+
+  /**
+   * Closes the current file, if any.
+   *
+   * <p>Closing {@code _outstream} flushes it and, when compressing, finishes the gzip stream and
+   * frees its {@link java.util.zip.Deflater}'s native memory; this runs even if the flush fails.
+   * The file's own stream is closed after it, so the file is closed even if finishing the gzip
+   * stream failed.
+   */
+  private void closeFile() throws IOException {
+    OutputStream outstream = _outstream;
+    OutputStream fileStream = _fileStream;
+    _outstream = null;
+    _fileStream = null;
+    try {
+      if (outstream != null) {
+        outstream.close();
+      }
+    } finally {
+      if (fileStream != null) {
+        fileStream.close(); // no-op if closing outstream already closed it
+      }
     }
   }
 
@@ -196,9 +229,7 @@ public class BufferStage {
           this._csvFileSize,
           _fileCount,
           this._csvFileBucketSize);
-      _outstream.flush();
-      _outstream.close();
-      _outstream = null;
+      closeFile();
       FileUploader fu = new FileUploader(_loader, _location, _file);
       fu.upload();
       _uploaders.add(fu);
@@ -223,8 +254,7 @@ public class BufferStage {
         _fileCount,
         this._csvFileBucketSize);
 
-    _outstream.flush();
-    _outstream.close();
+    closeFile();
     // last file
     if (_currentSize > 0) {
       FileUploader fu = new FileUploader(_loader, _location, _file);

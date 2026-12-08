@@ -21,6 +21,7 @@ import net.snowflake.client.internal.log.SFLogger;
 import net.snowflake.client.internal.log.SFLoggerFactory;
 import net.snowflake.client.internal.util.SecretDetector;
 import net.snowflake.common.core.SqlState;
+import org.apache.commons.io.IOUtils;
 import org.apache.http.Header;
 import org.apache.http.HttpEntity;
 import org.apache.http.HttpResponse;
@@ -83,11 +84,14 @@ public class DefaultResultStreamProvider implements ResultStreamProvider {
     InputStream inputStream;
     final HttpEntity entity = response.getEntity();
     Header encoding = response.getFirstHeader("Content-Encoding");
+    InputStream content = null;
     try {
       // create stream based on compression type
-      inputStream =
-          compressedStreamFactory.createBasedOnEncodingHeader(entity.getContent(), encoding);
+      content = entity.getContent();
+      inputStream = compressedStreamFactory.createBasedOnEncodingHeader(content, encoding);
     } catch (Exception ex) {
+      // Nobody else will close the response body (and so release the connection) on this path.
+      IOUtils.closeQuietly(content);
       logger.error(
           "Failed to decompress data: {}", (ArgSupplier) () -> describeForLogging(response));
 

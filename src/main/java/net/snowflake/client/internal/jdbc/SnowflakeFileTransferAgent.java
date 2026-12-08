@@ -18,6 +18,7 @@ import java.io.FileInputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.security.DigestOutputStream;
@@ -80,6 +81,7 @@ import org.apache.commons.codec.digest.DigestUtils;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.io.IOUtils;
 import org.apache.commons.io.filefilter.WildcardFileFilter;
+import org.apache.commons.io.output.CloseShieldOutputStream;
 
 /** Class for uploading/downloading files */
 public class SnowflakeFileTransferAgent extends SFBaseFileTransferAgent {
@@ -334,6 +336,7 @@ public class SnowflakeFileTransferAgent extends SFBaseFileTransferAgent {
   private static InputStreamWithMetadata compressStreamWithGZIP(
       InputStream inputStream, SFBaseSession session, String queryId) throws SnowflakeSQLException {
     FileBackedOutputStream tempStream = new FileBackedOutputStream(MAX_BUFFER_SIZE, true);
+    boolean succeeded = false;
 
     try {
 
@@ -342,19 +345,7 @@ public class SnowflakeFileTransferAgent extends SFBaseFileTransferAgent {
 
       CountingOutputStream countingStream = new CountingOutputStream(digestStream);
 
-      // construct a gzip stream with sync_flush mode
-      GZIPOutputStream gzipStream;
-
-      gzipStream = new GZIPOutputStream(countingStream, true);
-
-      IOUtils.copy(inputStream, gzipStream);
-
-      inputStream.close();
-
-      gzipStream.finish();
-      gzipStream.flush();
-
-      countingStream.flush();
+      gzipAndClose(inputStream, countingStream);
 
       // Normal flow will never hit here. This is only for testing purposes
       if (isInjectedFileTransferExceptionEnabled()
@@ -363,10 +354,13 @@ public class SnowflakeFileTransferAgent extends SFBaseFileTransferAgent {
         throw (NoSuchAlgorithmException) SnowflakeFileTransferAgent.injectedFileTransferException;
       }
 
-      return new InputStreamWithMetadata(
-          countingStream.getCount(),
-          Base64.getEncoder().encodeToString(digestStream.getMessageDigest().digest()),
-          tempStream);
+      InputStreamWithMetadata result =
+          new InputStreamWithMetadata(
+              countingStream.getCount(),
+              Base64.getEncoder().encodeToString(digestStream.getMessageDigest().digest()),
+              tempStream);
+      succeeded = true;
+      return result;
 
     } catch (IOException | NoSuchAlgorithmException ex) {
       logger.error("Exception compressing input stream", ex);
@@ -378,6 +372,11 @@ public class SnowflakeFileTransferAgent extends SFBaseFileTransferAgent {
           ErrorCode.INTERNAL_ERROR.getMessageCode(),
           ex,
           "error encountered for compression");
+    } finally {
+      if (!succeeded) {
+        // The caller never gets tempStream, so delete its temp file (if it spilled to disk) here.
+        resetQuietly(tempStream);
+      }
     }
   }
 
@@ -392,30 +391,22 @@ public class SnowflakeFileTransferAgent extends SFBaseFileTransferAgent {
   @Deprecated
   private static InputStreamWithMetadata compressStreamWithGZIPNoDigest(
       InputStream inputStream, SFBaseSession session, String queryId) throws SnowflakeSQLException {
-    try {
-      FileBackedOutputStream tempStream = new FileBackedOutputStream(MAX_BUFFER_SIZE, true);
+    FileBackedOutputStream tempStream = new FileBackedOutputStream(MAX_BUFFER_SIZE, true);
+    boolean succeeded = false;
 
+    try {
       CountingOutputStream countingStream = new CountingOutputStream(tempStream);
 
-      // construct a gzip stream with sync_flush mode
-      GZIPOutputStream gzipStream;
-
-      gzipStream = new GZIPOutputStream(countingStream, true);
-
-      IOUtils.copy(inputStream, gzipStream);
-
-      inputStream.close();
-
-      gzipStream.finish();
-      gzipStream.flush();
-
-      countingStream.flush();
+      gzipAndClose(inputStream, countingStream);
 
       // Normal flow will never hit here. This is only for testing purposes
       if (isInjectedFileTransferExceptionEnabled()) {
         throw (IOException) SnowflakeFileTransferAgent.injectedFileTransferException;
       }
-      return new InputStreamWithMetadata(countingStream.getCount(), null, tempStream);
+      InputStreamWithMetadata result =
+          new InputStreamWithMetadata(countingStream.getCount(), null, tempStream);
+      succeeded = true;
+      return result;
 
     } catch (IOException ex) {
       logger.error("Exception compressing input stream", ex);
@@ -427,6 +418,37 @@ public class SnowflakeFileTransferAgent extends SFBaseFileTransferAgent {
           ErrorCode.INTERNAL_ERROR.getMessageCode(),
           ex,
           "error encountered for compression");
+    } finally {
+      if (!succeeded) {
+        // The caller never gets tempStream, so delete its temp file (if it spilled to disk) here.
+        resetQuietly(tempStream);
+      }
+    }
+  }
+
+  /**
+   * Gzips {@code inputStream} into {@code out} (in sync_flush mode), closes {@code inputStream} and
+   * flushes {@code out}.
+   *
+   * <p>The gzip stream is always closed, because closing it is what frees its {@link
+   * java.util.zip.Deflater}'s native memory; {@code finish()} alone does not, and an unclosed
+   * stream keeps that memory (about 190 KB) until a garbage collection runs its cleaner. {@code
+   * out} itself is left open, as the caller reads the compressed bytes from the stream behind it.
+   */
+  static void gzipAndClose(InputStream inputStream, OutputStream out) throws IOException {
+    try (GZIPOutputStream gzipStream =
+        new GZIPOutputStream(CloseShieldOutputStream.wrap(out), true)) {
+      IOUtils.copy(inputStream, gzipStream);
+      inputStream.close();
+    }
+    out.flush();
+  }
+
+  private static void resetQuietly(FileBackedOutputStream stream) {
+    try {
+      stream.reset();
+    } catch (IOException ex) {
+      logger.debug("Failed to clean up temp file: {}", ex);
     }
   }
 
